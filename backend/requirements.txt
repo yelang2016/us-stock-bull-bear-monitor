@@ -1,0 +1,9 @@
+# 后端依赖（这些在你的 conda 环境里通常已自带）
+pandas>=2.0
+numpy>=1.24
+requests>=2.28
+statsmodels>=0.14   # Markov 区制转换（拐点实时概率）
+pyarrow>=12.0       # parquet 缓存
+fastapi>=0.100      # 可选：提供 JSON API
+uvicorn>=0.23       # 可选：跑 FastAPI
+PyYAML>=6.0

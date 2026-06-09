@@ -1,0 +1,68 @@
+name: 美股牛熊监控 · 每日运行
+
+# 触发：每个工作日 22:00 UTC（= 北京时间次日 06:00，美股收盘后），也可手动触发
+on:
+  schedule:
+    - cron: "0 22 * * 1-5"
+  workflow_dispatch: {}
+
+# GitHub Pages 部署所需权限
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest # 美国服务器，FRED/Yahoo/multpl 原生可达，无需 VPN
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: 安装后端依赖
+        run: pip install -r backend/requirements.txt
+
+      - name: 跑数据 + 微信推送
+        working-directory: backend
+        env:
+          ALERT_ALWAYS: "1"
+          SCT_SENDKEY: ${{ secrets.SCT_SENDKEY }} # 在仓库 Settings → Secrets 里配置
+        run: python run_daily.py
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 构建前端仪表盘
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: 上传 Pages 制品
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend/dist
+
+  # 把仪表盘部署到 GitHub Pages（可选；不开 Pages 时这个 job 会失败，但上面的推送已完成）
+  deploy-pages:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 部署到 Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
