@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build-and-push:
-    runs-on: ubuntu-latest # 美国服务器，FRED/Yahoo/multpl 原生可达，无需 VPN
+    runs-on: ubuntu-latest # 美国服务器；Yahoo/multpl 原生可达。FRED 抓取端点会限流 Azure IP，故走官方 API（需 FRED_API_KEY）
     steps:
       - uses: actions/checkout@v4
 
@@ -37,6 +37,7 @@ jobs:
         env:
           ALERT_ALWAYS: "1"
           SCT_SENDKEY: ${{ secrets.SCT_SENDKEY }} # 在仓库 Settings → Secrets 里配置
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }} # 免费申请，解锁 8 个宏观指标
         run: python run_daily.py
 
       - name: 安装 Node

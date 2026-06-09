@@ -85,32 +85,69 @@ def fetch_yahoo(symbol: str, *, force: bool = False) -> Optional[pd.Series]:
 
 
 # --------------------------------------------------------------------------- #
-# FRED（免费 CSV 端点，无需 key；被墙时自动失败 -> None）
+# FRED
+#   云端(GitHub Actions/Azure)上 fredgraph.csv 抓取端点会被限流 ReadTimeout。
+#   策略：① 有 FRED_API_KEY 就走官方 API（为自动化设计、稳定）；
+#         ② 否则/失败再退回 fredgraph.csv，带重试+更长超时。
+#   设置 key：环境变量 FRED_API_KEY（免费申请 https://fredaccount.stlouisfed.org）
 # --------------------------------------------------------------------------- #
+import os as _os
+from io import StringIO
+
+
+def _fred_via_api(series_id: str) -> Optional[pd.Series]:
+    api_key = _os.environ.get("FRED_API_KEY")
+    if not api_key:
+        return None
+    r = requests.get(
+        "https://api.stlouisfed.org/fred/series/observations",
+        params={"series_id": series_id, "api_key": api_key, "file_type": "json"},
+        headers=_HEADERS, timeout=30)
+    r.raise_for_status()
+    obs = r.json()["observations"]
+    df = pd.DataFrame(obs)[["date", "value"]]
+    df["date"] = pd.to_datetime(df["date"])
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")  # "." -> NaN
+    return df.dropna().set_index("date")["value"].rename(series_id)
+
+
+def _fred_via_csv(series_id: str, retries: int = 3) -> Optional[pd.Series]:
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+    last = None
+    for attempt in range(retries):
+        try:
+            r = requests.get(url, headers=_HEADERS, timeout=30)
+            r.raise_for_status()
+            df = pd.read_csv(StringIO(r.text))
+            df.columns = ["date", "value"]
+            df["date"] = pd.to_datetime(df["date"])
+            df["value"] = pd.to_numeric(df["value"], errors="coerce")
+            return df.dropna().set_index("date")["value"].rename(series_id)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    if last:
+        raise last
+    return None
+
+
 def fetch_fred(series_id: str, *, force: bool = False) -> Optional[pd.Series]:
-    """取 FRED 序列。网络不可达时返回缓存或 None（不抛异常）。"""
+    """取 FRED 序列：官方 API 优先，CSV 重试兜底。失败返回缓存或 None（不抛异常）。"""
     key = f"fred:{series_id}"
     if not force and _fresh(_cache_path(key)):
         cached = _read_cache(key)
         if cached is not None:
             return cached
 
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-    try:
-        r = requests.get(url, headers=_HEADERS, timeout=15)
-        r.raise_for_status()
-        from io import StringIO
-
-        df = pd.read_csv(StringIO(r.text))
-        df.columns = ["date", "value"]
-        df["date"] = pd.to_datetime(df["date"])
-        df["value"] = pd.to_numeric(df["value"], errors="coerce")
-        s = df.dropna().set_index("date")["value"].rename(series_id)
-        _write_cache(key, s)
-        return s
-    except Exception as exc:  # noqa: BLE001
-        print(f"  [fred] {series_id} 不可达（{type(exc).__name__}）；该指标将降级跳过")
-        return _read_cache(key)
+    for label, fn in (("api", _fred_via_api), ("csv", _fred_via_csv)):
+        try:
+            s = fn(series_id)
+            if s is not None and len(s) > 0:
+                _write_cache(key, s)
+                return s
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{label}:{type(exc).__name__}"
+    print(f"  [fred] {series_id} 不可达（{locals().get('last_err','no-key/empty')}）；降级跳过")
+    return _read_cache(key)
 
 
 # --------------------------------------------------------------------------- #
