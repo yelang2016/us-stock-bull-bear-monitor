@@ -47,7 +47,7 @@ def build_message(latest: dict) -> tuple[str, str]:
     score = latest["composite_score"]
     emoji = LIGHT_EMOJI[light]
     title = (
-        f"{emoji} 美股牛熊 {score}分·{BAND_CN[latest['composite_band']]} "
+        f"【美股牛熊】{emoji} {score}分·{BAND_CN[latest['composite_band']]} "
         f"信号{latest['signal_pct']}% {latest['as_of']}"
     )
     reg = latest["regime"]
