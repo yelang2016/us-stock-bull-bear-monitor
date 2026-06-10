@@ -102,7 +102,7 @@ def _fred_via_api(series_id: str) -> Optional[pd.Series]:
     r = requests.get(
         "https://api.stlouisfed.org/fred/series/observations",
         params={"series_id": series_id, "api_key": api_key, "file_type": "json"},
-        headers=_HEADERS, timeout=30)
+        headers=_HEADERS, timeout=15)
     r.raise_for_status()
     obs = r.json()["observations"]
     df = pd.DataFrame(obs)[["date", "value"]]
@@ -111,42 +111,41 @@ def _fred_via_api(series_id: str) -> Optional[pd.Series]:
     return df.dropna().set_index("date")["value"].rename(series_id)
 
 
-def _fred_via_csv(series_id: str, retries: int = 3) -> Optional[pd.Series]:
+def _fred_via_csv(series_id: str) -> Optional[pd.Series]:
+    """CSV 兜底：单次尝试，短超时。云端被限流时不重试以免雪崩。"""
     url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-    last = None
-    for attempt in range(retries):
-        try:
-            r = requests.get(url, headers=_HEADERS, timeout=30)
-            r.raise_for_status()
-            df = pd.read_csv(StringIO(r.text))
-            df.columns = ["date", "value"]
-            df["date"] = pd.to_datetime(df["date"])
-            df["value"] = pd.to_numeric(df["value"], errors="coerce")
-            return df.dropna().set_index("date")["value"].rename(series_id)
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-    if last:
-        raise last
-    return None
+    r = requests.get(url, headers=_HEADERS, timeout=8)
+    r.raise_for_status()
+    df = pd.read_csv(StringIO(r.text))
+    df.columns = ["date", "value"]
+    df["date"] = pd.to_datetime(df["date"])
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    return df.dropna().set_index("date")["value"].rename(series_id)
 
 
 def fetch_fred(series_id: str, *, force: bool = False) -> Optional[pd.Series]:
-    """取 FRED 序列：官方 API 优先，CSV 重试兜底。失败返回缓存或 None（不抛异常）。"""
+    """取 FRED 序列：有 key 直走 API（信任它）；没 key 走 CSV。失败返回缓存或 None。"""
     key = f"fred:{series_id}"
     if not force and _fresh(_cache_path(key)):
         cached = _read_cache(key)
         if cached is not None:
             return cached
 
-    for label, fn in (("api", _fred_via_api), ("csv", _fred_via_csv)):
+    # 决策：有 key 就只用 API，省去云端 CSV 的雪崩；没 key 才退到 CSV。
+    fns = [("api", _fred_via_api)] if _os.environ.get("FRED_API_KEY") \
+        else [("csv", _fred_via_csv)]
+    for label, fn in fns:
         try:
             s = fn(series_id)
             if s is not None and len(s) > 0:
                 _write_cache(key, s)
                 return s
         except Exception as exc:  # noqa: BLE001
-            last_err = f"{label}:{type(exc).__name__}"
-    print(f"  [fred] {series_id} 不可达（{locals().get('last_err','no-key/empty')}）；降级跳过")
+            detail = type(exc).__name__
+            resp = getattr(exc, "response", None)
+            if resp is not None and resp.status_code == 400:
+                detail = "HTTP400 — FRED_API_KEY 无效！检查是否为 32 位（不要多复制字符）"
+            print(f"  [fred] {series_id} {label} 失败：{detail}")
     return _read_cache(key)
 
 
@@ -229,12 +228,22 @@ def get_bundle(force: bool = False) -> dict[str, pd.Series]:
             print(f"  ✓ {name:6s} {sym:7s} {len(s):>6} 条  最新 {s.index[-1].date()} = {s.iloc[-1]:.2f}")
         else:
             print(f"  ✗ {name:6s} {sym:7s} 缺失")
-    print("拉取 FRED 数据（被墙则自动跳过）...")
-    for name, sid in FRED_SERIES.items():
-        s = fetch_fred(sid, force=force)
+    via = "API" if _os.environ.get("FRED_API_KEY") else "CSV"
+    print(f"拉取 FRED 数据（并发，via {via}）...")
+    from concurrent.futures import ThreadPoolExecutor
+    import time as _t
+    t0 = _t.time()
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(
+            lambda nv: (nv[0], nv[1], fetch_fred(nv[1], force=force)),
+            FRED_SERIES.items()))
+    for name, sid, s in results:
         if s is not None and len(s) > 0:
             bundle[name] = s
             print(f"  ✓ {name:14s} {sid:14s} {len(s):>5} 条")
+        else:
+            print(f"  ✗ {name:14s} {sid:14s} 缺失")
+    print(f"  └─ FRED 总耗时 {_t.time()-t0:.1f}s")
     print("拉取 multpl 估值数据 ...")
     for name in _MULTPL_URLS:
         s = fetch_multpl(name, force=force)
